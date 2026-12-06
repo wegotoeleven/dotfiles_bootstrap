@@ -247,7 +247,7 @@ main() {
     info "Bootstrap complete! Next steps:"
     echo "  cd ${DOTFILES_DIR:-${DEFAULT_DOTFILES_DIR}}"
     echo "  make all DRY_RUN=1   # preview everything"
-    echo "  make all             # upgrade, install, link and configure"
+    echo "  make all             # install, link and configure"
 }
 
 main "$@"
