@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 #
 # Clones the dotfiles repo and checks out only the catalog items listed
-# in this host's manifest.
+# in this host's manifest. The checkout itself is done by the repo's own
+# `make sync`, so this script only gets far enough to run it.
+#
+# DOTFILES_REPO_URL and DOTFILES_BRANCH override the repo and branch,
+# for example to test a branch before it is merged.
 
 set -euo pipefail
 
-readonly REPO_URL="git@github.com:wegotoeleven/dotfiles.git"
+readonly REPO_URL="${DOTFILES_REPO_URL:-git@github.com:wegotoeleven/dotfiles.git}"
+readonly BRANCH="${DOTFILES_BRANCH:-}"
 readonly DEFAULT_DOTFILES_DIR="${HOME}/.dotfiles"
 
 # Set by clone_dotfiles(); used in main() for the next-steps message.
@@ -35,8 +40,9 @@ detect_os() {
     esac
 }
 
-# Ensures git is available, installing Xcode Command Line Tools or
-# apt packages as needed.
+# Ensures git, make and python3 are available, installing Xcode Command
+# Line Tools or Linux packages as needed. The dotfiles runner is Python
+# driven by make.
 # Args: $1 — OS name as returned by detect_os.
 ensure_dependencies() {
     local os="${1}"
@@ -73,25 +79,43 @@ ensure_dependencies() {
             info "Xcode Command Line Tools installation complete."
         fi
 
-        command -v git &>/dev/null \
-            || fatal "git not found after installing Xcode Command Line Tools."
-
     elif [[ "${os}" == "linux" ]]; then
-        if ! command -v git &>/dev/null; then
-            info "git not found. Attempting to install..."
+        local missing=()
+        local tool
+        for tool in git make python3; do
+            command -v "${tool}" &>/dev/null || missing+=("${tool}")
+        done
+
+        if [[ ${#missing[@]} -gt 0 ]]; then
+            info "Installing: ${missing[*]}"
+            # sudo only when not already root, so this also works in a
+            # root shell without sudo, such as a fresh container.
+            local sudo=()
+            [[ "$(id -u)" -eq 0 ]] || sudo=(sudo)
             if command -v apt-get &>/dev/null; then
-                sudo apt-get update && sudo apt-get install -y git
+                "${sudo[@]}" apt-get update
+                "${sudo[@]}" apt-get install -y "${missing[@]}"
             elif command -v dnf &>/dev/null; then
-                sudo dnf install -y git
-            elif command -v yum &>/dev/null; then
-                sudo yum install -y git
+                "${sudo[@]}" dnf install -y "${missing[@]}"
             else
-                fatal "Cannot install git automatically; install it manually."
+                fatal "Cannot install ${missing[*]} automatically;" \
+                      "install them manually."
             fi
         fi
     fi
 
-    info "Dependencies verified: git available."
+    local tool
+    for tool in git make python3; do
+        command -v "${tool}" &>/dev/null || fatal "${tool} not found."
+    done
+    info "Dependencies verified: git, make and python3 available."
+}
+
+# Returns this machine's short hostname, the name of its manifest. Uses
+# uname rather than hostname, which minimal Linux installs can lack, and
+# matches how the dotfiles Makefile works out HOST.
+short_hostname() {
+    uname -n | cut -d. -f1
 }
 
 # Opens /dev/tty as FD 3 if stdin is not a terminal (e.g. curl | bash).
@@ -153,7 +177,8 @@ check_directory() {
 }
 
 # Clones the dotfiles repo with a sparse checkout of only the catalog
-# items listed in this machine's manifest.
+# items listed in this machine's manifest. Checks out just manifests and
+# the runner first, then lets `make sync` set the rest from the manifest.
 # Sets the DOTFILES_DIR global and changes the working directory on success.
 clone_dotfiles() {
     local dotfiles_dir
@@ -172,49 +197,34 @@ clone_dotfiles() {
     mkdir -p "$(dirname "${dotfiles_dir}")"
 
     local hostname
-    hostname="$(hostname -s)"
+    hostname="$(short_hostname)"
     info "Host: ${hostname}"
 
+    local clone_args=(--filter=blob:none --no-checkout)
+    [[ -z "${BRANCH}" ]] || clone_args+=(--branch "${BRANCH}")
+
     info "Cloning dotfiles to ${dotfiles_dir}..."
-    git clone --filter=blob:none --no-checkout "${REPO_URL}" "${dotfiles_dir}"
+    git clone "${clone_args[@]}" "${REPO_URL}" "${dotfiles_dir}"
     cd "${dotfiles_dir}" || fatal "Failed to cd to ${dotfiles_dir}."
 
-    # Sparse-checkout manifests/ only so we can verify this host has one.
+    # Check out the manifests and the runner only, so we can verify this
+    # host has a manifest and then run make. Cone mode always includes
+    # the files at the top of the repo, such as the Makefile.
     info "Checking for manifest..."
     git sparse-checkout init --cone
-    git sparse-checkout set manifests
+    git sparse-checkout set manifests lib
     git checkout
 
-    local manifest="${dotfiles_dir}/manifests/${hostname}"
-    [[ -f "${manifest}" ]] \
+    [[ -f "manifests/${hostname}" ]] \
         || fatal "No manifest found for host '${hostname}'." \
                  "Create manifests/${hostname} in the dotfiles repo first."
 
-    # Read catalog items from the manifest.
-    local items=()
-    while IFS= read -r line || [[ -n "${line}" ]]; do
-        [[ -n "${line}" ]] && items+=("${line}")
-    done < "${manifest}"
-
-    [[ ${#items[@]} -gt 0 ]] || fatal "Manifest for '${hostname}' is empty."
-
-    # Expand sparse checkout to include all required catalog items.
-    local sparse_dirs=("manifests" "dotbot")
-    local item
-    for item in "${items[@]}"; do
-        sparse_dirs+=("catalog/${item}")
-    done
-
-    info "Checking out catalog items: ${items[*]}"
-    git sparse-checkout set --skip-checks "${sparse_dirs[@]}"
-    git checkout
-    git submodule update --init --recursive \
-        || fatal "Failed to initialise submodules."
+    # make sync reads the manifest, checks out its catalog items and the
+    # dotbot submodule, and initialises submodules.
+    make sync || fatal "make sync failed."
 
     echo
     info "Dotfiles cloned to ${dotfiles_dir}"
-    echo "  Host:  ${hostname}"
-    echo "  Items: ${items[*]}"
     DOTFILES_DIR="${dotfiles_dir}"
 }
 
@@ -236,9 +246,8 @@ main() {
     echo
     info "Bootstrap complete! Next steps:"
     echo "  cd ${DOTFILES_DIR:-${DEFAULT_DOTFILES_DIR}}"
-    echo "  make dotfiles   # apply symlinks"
-    echo "  make install    # install packages"
-    echo "  make config     # apply system settings"
+    echo "  make all DRY_RUN=1   # preview everything"
+    echo "  make all             # upgrade, install, link and configure"
 }
 
 main "$@"
